@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StudyBuddy – AI Study Assistant</title>
+  <script>
+    // Apply the theme before styles load to avoid a light flash on dark pages.
+    (() => {
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem("sb_dark")); } catch {}
+      const dark = typeof saved === "boolean" ? saved : !!window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+      document.documentElement.classList.toggle("dark", dark);
+    })();
+  </script>
+  <link rel="stylesheet" href="./src/style.css" />
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+</head>
+<body>
+<div id="app" v-cloak>
+  <!-- Sidebar -->
+  <aside class="sidebar">
+    <div class="brand">📚 StudyBuddy</div>
+    <nav>
+      <button v-for="t in tabs" :key="t.id" :class="{ active: tab === t.id }" @click="tab = t.id">
+        <span>{{ t.icon }}</span> {{ t.label }}
+      </button>
+    </nav>
+    <div class="spacer"></div>
+    <button type="button" class="ghost theme-toggle" role="switch" :aria-checked="dark"
+      aria-label="Dark mode" :title="dark ? 'Switch to light mode' : 'Switch to dark mode'" @click="toggleTheme">
+      <span aria-hidden="true">{{ dark ? '☀️' : '🌙' }}</span>
+      <span>{{ dark ? 'Light' : 'Dark' }} mode</span>
+      <span class="theme-track" aria-hidden="true"><span class="theme-thumb"></span></span>
+    </button>
+    <button class="ghost" @click="showSettings = true">⚙️ Settings</button>
+    <div class="status" :class="{ on: hasKey }">{{ hasKey ? '● Connected to Claude' : '● Demo mode (no API key)' }}</div>
+  </aside>
+
+  <main>
+    <!-- CHAT -->
+    <section v-if="tab === 'chat'" class="panel chat">
+      <header>
+        <h2>Ask anything</h2>
+        <div class="row">
+          <select v-model="style">
+            <option value="simple">Explain simply (ELI5)</option>
+            <option value="detailed">Detailed</option>
+            <option value="socratic">Socratic (guide me)</option>
+          </select>
+          <button class="small" @click="messages = []">Clear</button>
+        </div>
+      </header>
+      <div class="messages" ref="msgBox">
+        <div v-if="!messages.length" class="empty">
+          <p>👋 Hey! Ask me about any subject — algorithms, databases, math, anything.</p>
+          <div class="chips">
+            <button v-for="s in suggestions" :key="s" @click="send(s)">{{ s }}</button>
+          </div>
+        </div>
+        <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
+          <div class="bubble" v-html="render(m.content)"></div>
+        </div>
+        <div v-if="loading" class="msg assistant"><div class="bubble typing"><i></i><i></i><i></i></div></div>
+      </div>
+      <form class="composer" @submit.prevent="send()">
+        <textarea v-model="input" rows="1" placeholder="Ask a question… (Enter to send, Shift+Enter for new line)"
+          @keydown.enter.exact.prevent="send()"></textarea>
+        <button :disabled="loading || !input.trim()">Send ➤</button>
+      </form>
+    </section>
+
+    <!-- SUMMARIZE -->
+    <section v-else-if="tab === 'summary'" class="panel">
+      <header><h2>Summarize notes</h2></header>
+      <div class="body">
+        <textarea v-model="notes" class="big" placeholder="Paste your notes or lecture text here…"></textarea>
+        <div class="row">
+          <button @click="summarize" :disabled="loading || !notes.trim()">{{ loading ? 'Working…' : '✨ Summarize' }}</button>
+          <button class="small" @click="makeCardsFromNotes" :disabled="loading || !notes.trim()">🃏 Make flashcards from notes</button>
+        </div>
+        <div v-if="summary" class="result" v-html="render(summary)"></div>
+      </div>
+    </section>
+
+    <!-- QUIZ -->
+    <section v-else-if="tab === 'quiz'" class="panel">
+      <header><h2>Quiz me</h2></header>
+      <div class="body">
+        <div class="row">
+          <input v-model="quizTopic" placeholder="Topic (e.g. SQL joins, binary trees)" @keydown.enter="makeQuiz" />
+          <select v-model.number="quizCount"><option>3</option><option>5</option><option>10</option></select>
+          <button @click="makeQuiz" :disabled="loading || !quizTopic.trim()">{{ loading ? 'Generating…' : 'Start quiz' }}</button>
+        </div>
+        <p v-if="error" class="error">{{ error }}</p>
+
+        <div v-if="quiz.length && !quizDone" class="card quiz">
+          <div class="progress"><div :style="{ width: (qi / quiz.length * 100) + '%' }"></div></div>
+          <small>Question {{ qi + 1 }} / {{ quiz.length }}</small>
+          <h3>{{ quiz[qi].q }}</h3>
+          <button v-for="(o, i) in quiz[qi].options" :key="i" class="option"
+            :class="{ correct: picked !== null && i === quiz[qi].answer, wrong: picked === i && i !== quiz[qi].answer }"
+            :disabled="picked !== null" @click="pick(i)">{{ o }}</button>
+          <div v-if="picked !== null" class="explain">
+            <p>{{ quiz[qi].explanation }}</p>
+            <button @click="nextQ">{{ qi + 1 === quiz.length ? 'See results' : 'Next →' }}</button>
+          </div>
+        </div>
+        <div v-if="quizDone" class="card center">
+          <h3>🎉 Score: {{ score }} / {{ quiz.length }}</h3>
+          <p>{{ score === quiz.length ? 'Perfect!' : score >= quiz.length / 2 ? 'Nice work — review the ones you missed.' : 'Keep practicing, you got this.' }}</p>
+          <button @click="makeQuiz">Try again</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- FLASHCARDS -->
+    <section v-else-if="tab === 'cards'" class="panel">
+      <header><h2>Flashcards</h2></header>
+      <div class="body">
+        <div class="row">
+          <input v-model="cardTopic" placeholder="Topic (e.g. OOP concepts)" @keydown.enter="makeCards" />
+          <button @click="makeCards" :disabled="loading || !cardTopic.trim()">{{ loading ? 'Generating…' : 'Generate' }}</button>
+        </div>
+        <p v-if="error" class="error">{{ error }}</p>
+
+        <div v-if="cards.length" class="deck">
+          <div class="flip" :class="{ flipped }" @click="flipped = !flipped">
+            <div class="face front">{{ cards[ci].front }}</div>
+            <div class="face back">{{ cards[ci].back }}</div>
+          </div>
+          <div class="row center">
+            <button class="small" @click="prevCard" :disabled="ci === 0">← Prev</button>
+            <span>{{ ci + 1 }} / {{ cards.length }}</span>
+            <button class="small" @click="nextCard" :disabled="ci === cards.length - 1">Next →</button>
+          </div>
+          <div class="row center">
+            <button class="small" @click="shuffle">🔀 Shuffle</button>
+            <button class="small" @click="saveDeck">💾 Save deck</button>
+          </div>
+        </div>
+
+        <div v-if="savedDecks.length" class="saved">
+          <h3>Saved decks</h3>
+          <div v-for="(d, i) in savedDecks" :key="d.id" class="deck-item">
+            <span>{{ d.name }} <small>({{ d.cards.length }})</small></span>
+            <span>
+              <button class="small" @click="loadDeck(d)">Open</button>
+              <button class="small danger" @click="deleteDeck(i)">✕</button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TIMER -->
+    <section v-else-if="tab === 'timer'" class="panel">
+      <header><h2>Focus timer</h2></header>
+      <div class="body center">
+        <div class="mode-switch">
+          <button :class="{ active: timerMode === 'focus' }" @click="setTimer('focus')">Focus 25</button>
+          <button :class="{ active: timerMode === 'break' }" @click="setTimer('break')">Break 5</button>
+        </div>
+        <div class="clock">{{ clock }}</div>
+        <div class="row center">
+          <button @click="toggleTimer">{{ running ? 'Pause' : 'Start' }}</button>
+          <button class="small" @click="setTimer(timerMode)">Reset</button>
+        </div>
+        <p>🍅 Sessions completed today: <b>{{ sessions }}</b></p>
+      </div>
+    </section>
+  </main>
+
+  <!-- Settings modal -->
+  <div v-if="showSettings" class="modal" @click.self="showSettings = false">
+    <div class="dialog">
+      <h3>Settings</h3>
+      <label>Anthropic API key</label>
+      <input type="password" v-model="settings.apiKey" placeholder="sk-ant-…" />
+      <label>Model</label>
+      <input v-model="settings.model" />
+      <p class="note">
+        ⚠️ Your key is stored only in this browser (localStorage) and sent directly to Anthropic.
+        That's fine for personal use — for a real deployment, put the API call behind your own backend.
+        Leave empty to use demo mode.
+      </p>
+      <div class="row">
+        <button @click="saveSettings">Save</button>
+        <button class="small" @click="showSettings = false">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
